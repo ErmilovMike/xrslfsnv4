@@ -1,0 +1,620 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  xrslfsnv4 — установщик self-SNI узла (маскировка под собственный сайт)
+#  v4.0.0
+#
+#  Что делает:
+#    nginx-заглушка на домене  ->  сертификат Let's Encrypt  ->  Xray
+#    (VLESS + XTLS-Vision + TLS 1.3) на :443 с fallback на заглушку.
+#
+#  Ключевое отличие от апстрима ServerTechnologies/xray-with-selfsni:
+#    * выход принудительно по IPv4 (лечит зависание YouTube из-за
+#      заблокированного IPv6-маршрута);
+#    * включён sniffing (домен восстанавливается из TLS SNI);
+#    * конфиг проверяется ядром до перезапуска, с откатом при ошибке;
+#    * повторный запуск не убивает пользователей;
+#    * аккуратные права на приватный ключ (640 root:xray).
+#
+#  Быстрый старт:
+#    export domain=example.com
+#    bash -c "$(curl -4 -fsSL https://raw.githubusercontent.com/ErmilovMike/xrslfsnv4/main/setup)"
+#
+#  Только переписать конфиг на уже установленном узле (без сертификатов и nginx):
+#    CONFIG_ONLY=1 bash -c "$(curl -4 -fsSL .../setup)"
+#
+#  Параметры (переменные окружения): domain, BLOCK_QUIC=1, SKIP_BBR=1,
+#  FORCE=1, CONFIG_ONLY=1, XRAY_VERSION=x.y.z, ACME_EMAIL=...
+# =============================================================================
+set -Eeuo pipefail
+# Рестарт ядра может оборвать SSH-сессию (особенно если она идёт через этот же
+# узел). Не даём установке умереть вместе с ней.
+trap '' HUP
+
+BUILD_VER="4.0.0"
+RAW_BASE="${RAW_BASE:-https://raw.githubusercontent.com/ErmilovMike/xrslfsnv4/main}"
+
+DOMAIN="${domain:-${DOMAIN:-}}"
+BLOCK_QUIC="${BLOCK_QUIC:-0}"
+SKIP_BBR="${SKIP_BBR:-0}"
+FORCE="${FORCE:-0}"
+CONFIG_ONLY="${CONFIG_ONLY:-0}"
+XRAY_VERSION="${XRAY_VERSION:-}"
+ACME_EMAIL="${ACME_EMAIL:-}"
+
+XRAY_ETC="/usr/local/etc/xray"
+CONFIG="$XRAY_ETC/config.json"
+KEYS="$XRAY_ETC/.keys"
+CERT_DIR="$XRAY_ETC/xray_cert"
+WEBROOT="/var/www/html"
+LOG="/root/xrslfsnv4-install.log"
+ACME="$HOME/.acme.sh/acme.sh"
+
+# -----------------------------------------------------------------------------
+#  Вспомогательное
+# -----------------------------------------------------------------------------
+log()  { printf '[xr] %s\n' "$*"; }
+warn() { printf '[xr] ВНИМАНИЕ: %s\n' "$*" >&2; }
+die()  { printf '[xr] ОШИБКА: %s\n' "$*" >&2; exit 1; }
+
+on_error() {
+  local rc=$?
+  printf '[xr] Ошибка на строке %s (код %s). Лог: %s\n' \
+    "${BASH_LINENO[0]}" "$rc" "$LOG" >&2
+  exit "$rc"
+}
+trap on_error ERR
+
+# Пишем в файл, а терминал смотрим через отдельный tail. Так рестарт ядра,
+# который рвёт SSH (если сессия идёт через этот же узел), не убивает установку.
+begin_logging() {
+  mkdir -p "$(dirname "$LOG")"
+  touch "$LOG"
+  printf 'Вывод пишется в %s (можно смотреть: tail -f %s)\n' "$LOG" "$LOG"
+  exec >>"$LOG" 2>&1
+  if [ -t 1 ] && [ -w /dev/tty ]; then
+    tail -n 0 -f "$LOG" >/dev/tty 2>/dev/null &
+    LOG_TAIL=$!
+    trap 'kill "${LOG_TAIL:-}" 2>/dev/null || true' EXIT
+  fi
+}
+
+usage() {
+  cat <<'USAGE'
+xrslfsnv4 — установщик self-SNI узла
+
+  export domain=example.com
+  bash setup
+
+Переменные окружения:
+  domain=...        домен, указывающий A-записью на этот сервер (обязателен)
+  CONFIG_ONLY=1     только пересобрать конфиг Xray и CLI, ничего не переустанавливая
+  BLOCK_QUIC=1      заблокировать QUIC (UDP/443) для YouTube, чтобы приложения шли по TCP
+  SKIP_BBR=1        не включать BBR
+  FORCE=1           игнорировать несовпадение DNS, перевыпустить сертификат
+  XRAY_VERSION=...  установить конкретную версию ядра вместо последней
+  ACME_EMAIL=...    e-mail для Let's Encrypt
+USAGE
+}
+
+case "${1:-}" in -h|--help) usage; exit 0 ;; esac
+
+# -----------------------------------------------------------------------------
+#  1. Проверки
+# -----------------------------------------------------------------------------
+[ "$(id -u)" -eq 0 ] || die "Запускать нужно от root."
+
+if [ -f /etc/os-release ]; then
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  case "${ID:-}" in
+    ubuntu|debian) : ;;
+    *) warn "Скрипт писался под Ubuntu/Debian, тут ${ID:-неизвестно}. Продолжаю." ;;
+  esac
+fi
+
+if [ -f "$KEYS" ]; then
+  DOMAIN="${DOMAIN:-$(awk -F': ' '/^domain/ {print $2}' "$KEYS")}"
+fi
+[ -n "$DOMAIN" ] || die "Не задан домен. Пример: export domain=example.com"
+[[ "$DOMAIN" =~ ^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$ ]] \
+  || die "Некорректный домен: $DOMAIN"
+
+mkdir -p "$(dirname "$LOG")"
+begin_logging
+log "xrslfsnv4 v$BUILD_VER, домен: $DOMAIN"
+
+# -----------------------------------------------------------------------------
+#  2. Базовые пакеты
+# -----------------------------------------------------------------------------
+if ! command -v curl >/dev/null 2>&1; then
+  apt-get update -qq
+  apt-get install -y -qq curl ca-certificates
+fi
+
+apt_install() {
+  export DEBIAN_FRONTEND=noninteractive
+  log "Ставлю пакеты…"
+  apt-get update -qq
+  local pkgs="curl wget jq qrencode ca-certificates openssl"
+  [ "$CONFIG_ONLY" = "0" ] && pkgs="$pkgs nginx"
+  # shellcheck disable=SC2086
+  apt-get install -y -qq $pkgs
+}
+
+check_dns() {
+  local ip resolved
+  ip=$(curl -4 -fsS --max-time 10 https://api.ipify.org || true)
+  [ -n "$ip" ] || { warn "Не удалось узнать внешний IPv4, пропускаю проверку DNS."; return 0; }
+  resolved=$(getent ahostsv4 "$DOMAIN" | awk '{print $1}' | sort -u | tr '\n' ' ')
+  if [ -z "$resolved" ]; then
+    die "Домен $DOMAIN не резолвится. Создай A-запись на $ip и подожди обновления DNS."
+  fi
+  if ! printf '%s\n' "$resolved" | grep -qw "$ip"; then
+    if [ "$FORCE" = "1" ]; then
+      warn "DNS: $DOMAIN -> $resolved, а сервер $ip. Продолжаю из-за FORCE=1."
+    else
+      die "DNS: $DOMAIN -> $resolved, а сервер $ip. Let's Encrypt не выдаст сертификат. Исправь A-запись или запусти с FORCE=1."
+    fi
+  fi
+  log "DNS в порядке: $DOMAIN -> $ip"
+}
+
+# -----------------------------------------------------------------------------
+#  3. nginx: заглушка + отдельная локация для ACME
+# -----------------------------------------------------------------------------
+configure_nginx() {
+  log "Настраиваю nginx…"
+  cat > /etc/nginx/sites-available/default <<EOF
+server {
+    listen 80;
+    server_name ${DOMAIN};
+
+    # ACME-челлендж должен отдаваться напрямую, без редиректа на https,
+    # иначе автопродление сертификата ломается.
+    location /.well-known/acme-challenge/ {
+        root ${WEBROOT};
+        default_type "text/plain";
+        try_files \$uri =404;
+    }
+
+    location / {
+        return 301 https://\$http_host\$request_uri;
+    }
+}
+
+server {
+    listen 127.0.0.1:8080;
+    server_name ${DOMAIN};
+    root ${WEBROOT};
+    index index.html;
+    server_tokens off;
+    add_header Strict-Transport-Security "max-age=63072000" always;
+}
+EOF
+  ln -sfn /etc/nginx/sites-available/default /etc/nginx/sites-enabled/default
+
+  if [ ! -f "$WEBROOT/index.html" ] && [ -f "$WEBROOT/index.nginx-debian.html" ]; then
+    mv "$WEBROOT/index.nginx-debian.html" "$WEBROOT/index.html"
+  fi
+
+  nginx -t
+  systemctl enable nginx >/dev/null 2>&1 || true
+  systemctl reload nginx 2>/dev/null || systemctl restart nginx
+}
+
+# -----------------------------------------------------------------------------
+#  4. Ядро
+# -----------------------------------------------------------------------------
+install_xray_core() {
+  log "Ставлю ядро Xray…"
+  local url="https://github.com/XTLS/Xray-install/raw/main/install-release.sh"
+  if [ -n "$XRAY_VERSION" ]; then
+    bash -c "$(curl -4 -fsSL "$url")" @ install --version "$XRAY_VERSION"
+  else
+    bash -c "$(curl -4 -fsSL "$url")" @ install
+  fi
+  systemctl enable xray >/dev/null 2>&1 || true
+}
+
+# -----------------------------------------------------------------------------
+#  5. Сертификат
+# -----------------------------------------------------------------------------
+issue_cert() {
+  log "Выпускаю сертификат Let's Encrypt для $DOMAIN…"
+  if [ ! -x "$ACME" ]; then
+    curl -fsSL https://get.acme.sh | sh -s email="${ACME_EMAIL:-admin@$DOMAIN}"
+  fi
+  "$ACME" --set-default-ca --server letsencrypt >/dev/null
+
+  if [ ! -d "$HOME/.acme.sh/${DOMAIN}_ecc" ] || [ "$FORCE" = "1" ]; then
+    if [ "$FORCE" = "1" ]; then
+      "$ACME" --issue -d "$DOMAIN" -w "$WEBROOT" --keylength ec-256 --force
+    else
+      "$ACME" --issue -d "$DOMAIN" -w "$WEBROOT" --keylength ec-256
+    fi
+  else
+    log "Сертификат уже есть, перевыпуск не нужен."
+  fi
+
+  install -d -o root -g xray -m 0750 "$CERT_DIR"
+  [ -f "$HOME/.acme.sh/${DOMAIN}_ecc/fullchain.cer" ] || die "Сертификат не найден в $HOME/.acme.sh/${DOMAIN}_ecc — выпуск не удался."
+  # reloadcmd: при каждом продлении acme.sh сам переуложит файлы и перезапустит ядро.
+  "$ACME" --install-cert -d "$DOMAIN" --ecc \
+    --key-file "$CERT_DIR/xray.key" \
+    --fullchain-file "$CERT_DIR/xray.crt" \
+    --reloadcmd "systemctl restart xray 2>/dev/null || true"
+
+  chown root:xray "$CERT_DIR/xray.key" "$CERT_DIR/xray.crt"
+  chmod 0640 "$CERT_DIR/xray.key"
+  chmod 0644 "$CERT_DIR/xray.crt"
+
+  # Страховка: свой cron на случай, если acme.sh его не поставил.
+  if ! crontab -l 2>/dev/null | grep -q 'acme.sh --cron'; then
+    { crontab -l 2>/dev/null || true; echo "17 3 * * * \"$ACME\" --cron --home \"$HOME/.acme.sh\" > /dev/null"; } | crontab -
+  fi
+}
+
+# -----------------------------------------------------------------------------
+#  6. Конфиг
+# -----------------------------------------------------------------------------
+render_config() {
+  local old_users="[]" backup=""
+  if [ -f "$CONFIG" ]; then
+    backup="$CONFIG.bak.$(date +%Y%m%d-%H%M%S)"
+    cp -a "$CONFIG" "$backup"
+    old_users=$(jq -c '[.inbounds[0].settings.clients[] | select(.email != "main")]' "$CONFIG" 2>/dev/null || echo '[]')
+  fi
+
+  log "Пишу конфиг Xray…"
+  cat > "$CONFIG" <<EOF
+{
+    "log": {
+        "loglevel": "warning"
+    },
+    "dns": {
+        "servers": [
+            "https+local://1.1.1.1/dns-query",
+            "localhost"
+        ],
+        "queryStrategy": "UseIPv4"
+    },
+    "routing": {
+        "domainStrategy": "IPIfNonMatch",
+        "rules": [
+            {
+                "type": "field",
+                "domain": [
+                    "geosite:category-ads-all"
+                ],
+                "outboundTag": "block"
+            }
+        ]
+    },
+    "inbounds": [
+        {
+            "port": 443,
+            "protocol": "vless",
+            "settings": {
+                "clients": [
+                    {
+                        "email": "main",
+                        "id": "${UUID}",
+                        "flow": "xtls-rprx-vision",
+                        "level": 0
+                    }
+                ],
+                "decryption": "none",
+                "fallbacks": [
+                    {
+                        "dest": 8080
+                    }
+                ]
+            },
+            "streamSettings": {
+                "network": "tcp",
+                "security": "tls",
+                "tlsSettings": {
+                    "fingerprint": "chrome",
+                    "alpn": [
+                        "http/1.1"
+                    ],
+                    "certificates": [
+                        {
+                            "certificateFile": "${CERT_DIR}/xray.crt",
+                            "keyFile": "${CERT_DIR}/xray.key"
+                        }
+                    ]
+                }
+            },
+            "sniffing": {
+                "enabled": true,
+                "destOverride": [
+                    "http",
+                    "tls",
+                    "quic"
+                ],
+                "routeOnly": false
+            }
+        }
+    ],
+    "outbounds": [
+        {
+            "protocol": "freedom",
+            "tag": "direct",
+            "streamSettings": {
+                "sockopt": {
+                    "domainStrategy": "UseIPv4"
+                }
+            }
+        },
+        {
+            "protocol": "blackhole",
+            "tag": "block"
+        }
+    ]
+}
+EOF
+
+  if [ "$old_users" != "[]" ] && [ "$old_users" != "null" ]; then
+    jq --argjson u "$old_users" '.inbounds[0].settings.clients += $u' "$CONFIG" > "$CONFIG.tmp" \
+      && mv "$CONFIG.tmp" "$CONFIG"
+    log "Перенёс пользователей из прошлого конфига: $(printf '%s' "$old_users" | jq length)"
+  fi
+
+  if [ "$BLOCK_QUIC" = "1" ]; then
+    log "Включаю блокировку QUIC (UDP/443) для YouTube."
+    jq '.routing.rules += [{
+          "type": "field",
+          "network": "udp",
+          "domain": ["domain:youtube.com","domain:youtu.be","domain:googlevideo.com","domain:ytimg.com","domain:ggpht.com"],
+          "outboundTag": "block"
+        }]' "$CONFIG" > "$CONFIG.tmp" && mv "$CONFIG.tmp" "$CONFIG"
+  fi
+
+  chown root:xray "$CONFIG"
+  chmod 0640 "$CONFIG"
+
+  if ! xray -test -c "$CONFIG"; then
+    if [ -n "$backup" ] && [ -f "$backup" ]; then
+      cp -a "$backup" "$CONFIG"
+      chown root:xray "$CONFIG"; chmod 0640 "$CONFIG"
+      die "Конфиг не прошёл проверку ядра. Вернул предыдущий из $backup"
+    fi
+    die "Конфиг не прошёл проверку ядра."
+  fi
+}
+
+# -----------------------------------------------------------------------------
+#  7. CLI-утилиты
+# -----------------------------------------------------------------------------
+install_cli() {
+  log "Ставлю CLI-утилиты…"
+
+  cat > /usr/local/bin/userlist <<'CLI'
+#!/usr/bin/env bash
+set -euo pipefail
+CFG=/usr/local/etc/xray/config.json
+mapfile -t emails < <(jq -r '.inbounds[0].settings.clients[].email' "$CFG")
+if [ "${#emails[@]}" -eq 0 ]; then echo "Список клиентов пуст"; exit 0; fi
+echo "Список клиентов:"
+for i in "${!emails[@]}"; do echo "$((i+1)). ${emails[$i]}"; done
+CLI
+
+  cat > /usr/local/bin/mainuser <<'CLI'
+#!/usr/bin/env bash
+set -euo pipefail
+CFG=/usr/local/etc/xray/config.json
+KEYS=/usr/local/etc/xray/.keys
+uuid=$(awk -F': ' '/^uuid/ {print $2}' "$KEYS")
+domain=$(awk -F': ' '/^domain/ {print $2}' "$KEYS")
+port=$(jq -r '.inbounds[0].port' "$CFG")
+fp=$(jq -r '.inbounds[0].streamSettings.tlsSettings.fingerprint' "$CFG")
+link="vless://${uuid}@${domain}:${port}?type=tcp&security=tls&sni=${domain}&alpn=http%2F1.1&fp=${fp}&flow=xtls-rprx-vision&encryption=none#main"
+echo
+echo "Ссылка для подключения:"
+echo "$link"
+echo
+if command -v qrencode >/dev/null 2>&1; then
+  echo "QR-код:"
+  printf '%s\n' "$link" | qrencode -t ansiutf8
+fi
+CLI
+
+  cat > /usr/local/bin/newuser <<'CLI'
+#!/usr/bin/env bash
+set -euo pipefail
+CFG=/usr/local/etc/xray/config.json
+KEYS=/usr/local/etc/xray/.keys
+read -r -p "Введите имя пользователя (email): " email
+if [[ -z "$email" || "$email" == *" "* ]]; then
+  echo "Имя пользователя не может быть пустым или содержать пробелы."; exit 1
+fi
+if jq -e --arg e "$email" '.inbounds[0].settings.clients[] | select(.email == $e)' "$CFG" >/dev/null; then
+  echo "Пользователь с таким именем уже существует."; exit 1
+fi
+uuid=$(xray uuid)
+tmp=$(mktemp --suffix=.json)
+if ! jq --arg e "$email" --arg u "$uuid" \
+    '.inbounds[0].settings.clients += [{"email":$e,"id":$u,"flow":"xtls-rprx-vision","level":0}]' \
+    "$CFG" > "$tmp"; then
+  echo "Ошибка jq."; rm -f "$tmp"; exit 1
+fi
+if ! xray -test -c "$tmp"; then
+  echo "Новый конфиг не прошёл проверку, откат."; rm -f "$tmp"; exit 1
+fi
+mv "$tmp" "$CFG"; chown root:xray "$CFG"; chmod 0640 "$CFG"
+systemctl restart xray
+domain=$(awk -F': ' '/^domain/ {print $2}' "$KEYS")
+port=$(jq -r '.inbounds[0].port' "$CFG")
+fp=$(jq -r '.inbounds[0].streamSettings.tlsSettings.fingerprint' "$CFG")
+link="vless://${uuid}@${domain}:${port}?type=tcp&security=tls&sni=${domain}&alpn=http%2F1.1&fp=${fp}&flow=xtls-rprx-vision&encryption=none#${email}"
+echo; echo "Ссылка для подключения:"; echo "$link"; echo
+if command -v qrencode >/dev/null 2>&1; then echo "QR-код:"; printf '%s\n' "$link" | qrencode -t ansiutf8; fi
+CLI
+
+  cat > /usr/local/bin/rmuser <<'CLI'
+#!/usr/bin/env bash
+set -euo pipefail
+CFG=/usr/local/etc/xray/config.json
+mapfile -t emails < <(jq -r '.inbounds[0].settings.clients[].email' "$CFG")
+if [ "${#emails[@]}" -eq 0 ]; then echo "Нет клиентов для удаления."; exit 0; fi
+echo "Список клиентов:"
+for i in "${!emails[@]}"; do echo "$((i+1)). ${emails[$i]}"; done
+read -r -p "Введите номер клиента для удаления: " choice
+if ! [[ "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > ${#emails[@]} )); then
+  echo "Ошибка: номер должен быть от 1 до ${#emails[@]}"; exit 1
+fi
+selected="${emails[$((choice-1))]}"
+tmp=$(mktemp --suffix=.json)
+jq --arg e "$selected" '(.inbounds[0].settings.clients) |= map(select(.email != $e))' "$CFG" > "$tmp"
+if ! xray -test -c "$tmp"; then echo "Конфиг не прошёл проверку, откат."; rm -f "$tmp"; exit 1; fi
+mv "$tmp" "$CFG"; chown root:xray "$CFG"; chmod 0640 "$CFG"
+systemctl restart xray
+echo "Клиент $selected удалён."
+CLI
+
+  cat > /usr/local/bin/sharelink <<'CLI'
+#!/usr/bin/env bash
+set -euo pipefail
+CFG=/usr/local/etc/xray/config.json
+KEYS=/usr/local/etc/xray/.keys
+mapfile -t emails < <(jq -r '.inbounds[0].settings.clients[].email' "$CFG")
+if [ "${#emails[@]}" -eq 0 ]; then echo "Список клиентов пуст"; exit 0; fi
+for i in "${!emails[@]}"; do echo "$((i+1)). ${emails[$i]}"; done
+read -r -p "Выберите клиента: " choice
+if ! [[ "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > ${#emails[@]} )); then
+  echo "Ошибка: номер должен быть от 1 до ${#emails[@]}"; exit 1
+fi
+email="${emails[$((choice-1))]}"
+uuid=$(jq -r --arg e "$email" '.inbounds[0].settings.clients[] | select(.email==$e) | .id' "$CFG")
+domain=$(awk -F': ' '/^domain/ {print $2}' "$KEYS")
+port=$(jq -r '.inbounds[0].port' "$CFG")
+fp=$(jq -r '.inbounds[0].streamSettings.tlsSettings.fingerprint' "$CFG")
+link="vless://${uuid}@${domain}:${port}?type=tcp&security=tls&sni=${domain}&alpn=http%2F1.1&fp=${fp}&flow=xtls-rprx-vision&encryption=none#${email}"
+echo; echo "Ссылка для подключения:"; echo "$link"; echo
+if command -v qrencode >/dev/null 2>&1; then echo "QR-код:"; printf '%s\n' "$link" | qrencode -t ansiutf8; fi
+CLI
+
+  cat > /usr/local/bin/xrstatus <<'CLI'
+#!/usr/bin/env bash
+set -uo pipefail
+CFG=/usr/local/etc/xray/config.json
+KEYS=/usr/local/etc/xray/.keys
+CERT=/usr/local/etc/xray/xray_cert/xray.crt
+echo "xrslfsnv4 — состояние узла"
+echo "  ядро:       $(xray version 2>/dev/null | head -1)"
+echo "  сервис:     $(systemctl is-active xray 2>/dev/null)"
+echo "  домен:      $(awk -F': ' '/^domain/ {print $2}' "$KEYS" 2>/dev/null)"
+echo "  клиентов:   $(jq -r '.inbounds[0].settings.clients | length' "$CFG" 2>/dev/null)"
+echo "  порт:       $(jq -r '.inbounds[0].port' "$CFG" 2>/dev/null)/$(jq -r '.inbounds[0].streamSettings.network' "$CFG" 2>/dev/null)"
+echo "  сертификат: $(openssl x509 -in "$CERT" -noout -enddate 2>/dev/null | cut -d= -f2)"
+echo "  sniffing:   $(jq -r '.inbounds[0].sniffing.enabled // false' "$CFG" 2>/dev/null)"
+echo "  out IPv4:   $(jq -r '.outbounds[0].streamSettings.sockopt.domainStrategy // "AsIs"' "$CFG" 2>/dev/null)"
+echo "  dns IPv4:   $(jq -r '.dns.queryStrategy // "AsIs"' "$CFG" 2>/dev/null)"
+echo "  quic block: $(jq -r '[.routing.rules[] | select(.outboundTag=="block" and .network=="udp")] | length > 0' "$CFG" 2>/dev/null)"
+printf '  выход:      '
+curl -4 -s -o /dev/null -w '%{http_code} за %{time_total}s\n' --max-time 10 https://www.youtube.com/ || echo "FAIL"
+CLI
+
+  chmod 0755 /usr/local/bin/{userlist,mainuser,newuser,rmuser,sharelink,xrstatus}
+
+  cat > "$HOME/help" <<'HELP'
+
+  xrslfsnv4 — шпаргалка
+
+    mainuser   ссылка и QR основного клиента
+    newuser    создать клиента
+    rmuser     удалить клиента
+    sharelink  ссылка для выбранного клиента
+    userlist   список клиентов
+    xrstatus   состояние узла (ядро, сертификат, IPv4-стратегия, выход)
+
+  Конфиг:      /usr/local/etc/xray/config.json
+  Ключи:       /usr/local/etc/xray/.keys
+  Сертификат:  /usr/local/etc/xray/xray_cert/
+  Сайт:        /var/www/html
+
+  Перезапуск:  systemctl restart xray
+  Логи:        journalctl -u xray -f
+  Проверка:    xray -test -c /usr/local/etc/xray/config.json
+HELP
+}
+
+# -----------------------------------------------------------------------------
+#  8. BBR
+# -----------------------------------------------------------------------------
+enable_bbr() {
+  [ "$SKIP_BBR" = "1" ] && return 0
+  local cur
+  cur=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "")
+  if [ "$cur" = "bbr" ]; then
+    log "BBR уже включён."
+    return 0
+  fi
+  log "Включаю BBR…"
+  grep -q '^net.core.default_qdisc' /etc/sysctl.conf || echo "net.core.default_qdisc=fq" >> /etc/sysctl.conf
+  grep -q '^net.ipv4.tcp_congestion_control' /etc/sysctl.conf || echo "net.ipv4.tcp_congestion_control=bbr" >> /etc/sysctl.conf
+  sysctl -p >/dev/null 2>&1 || true
+}
+
+# -----------------------------------------------------------------------------
+#  9. Запуск и проверка
+# -----------------------------------------------------------------------------
+start_and_check() {
+  log "Перезапускаю ядро…"
+  systemctl daemon-reload
+  systemctl restart xray
+  sleep 2
+  systemctl is-active --quiet xray || die "xray не запустился. Смотри journalctl -u xray -n 50"
+
+  local code
+  code=$(curl -4 -s -o /dev/null -w '%{http_code}' --max-time 10 https://www.youtube.com/ || true)
+  if [ "$code" != "200" ]; then
+    warn "Тест выхода вернул код ${code:-000}. IPv4-маршрут до YouTube может быть закрыт провайдером."
+  else
+    log "Тест выхода: 200 OK."
+  fi
+}
+
+# -----------------------------------------------------------------------------
+#  main
+# -----------------------------------------------------------------------------
+if [ "$CONFIG_ONLY" = "0" ]; then
+  check_dns
+  apt_install
+  configure_nginx
+  install_xray_core
+  issue_cert
+else
+  log "Режим CONFIG_ONLY: меняю только конфиг и CLI."
+  command -v xray >/dev/null 2>&1 || die "Ядро xray не найдено, полная установка нужна."
+  apt_install
+fi
+
+command -v xray >/dev/null 2>&1 || die "Ядро xray не найдено."
+
+if [ -f "$KEYS" ]; then
+  UUID=$(awk -F': ' '/^uuid/ {print $2}' "$KEYS")
+fi
+[ -n "${UUID:-}" ] || UUID=$(xray uuid)
+
+{ [ -f "$KEYS" ] && cp -a "$KEYS" "$KEYS.bak"; } || true
+cat > "$KEYS" <<EOF
+uuid: $UUID
+domain: $DOMAIN
+version: $BUILD_VER
+EOF
+chown root:xray "$KEYS" 2>/dev/null || true
+chmod 0640 "$KEYS" 2>/dev/null || true
+
+render_config
+install_cli
+enable_bbr
+start_and_check
+
+log "Готово. Версия $BUILD_VER."
+if [ "$CONFIG_ONLY" = "0" ]; then
+  /usr/local/bin/mainuser
+else
+  /usr/local/bin/xrstatus
+fi
